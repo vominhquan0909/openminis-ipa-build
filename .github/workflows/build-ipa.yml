@@ -1,0 +1,162 @@
+name: Build OpenMinis IPA (unsigned, for ESign)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned upstream commit: v1.16 (2026-12-12)
+  UPSTREAM_SHA: 91901db77349579890c2449d607a19e93caf5274
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+    steps:
+      - name: Select Xcode 26.2 if present
+        run: |
+          if [ -d /Applications/Xcode_26.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h /
+
+      - name: Install build tools
+        run: |
+          brew install ninja llvm libarchive pkg-config meson
+          python3 -m pip install --user meson || true
+          echo "$HOME/Library/Python/3.9/bin" >> "$GITHUB_PATH"
+          meson --version; ninja --version; go version || true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+
+      - name: Clone OpenMinis (pinned) + iSH submodule only
+        run: |
+          git clone https://github.com/OpenMinis/OpenMinis.git OpenMinis
+          cd OpenMinis
+          git checkout "$UPSTREAM_SHA"
+          git submodule update --init --depth 1 deps/ish
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+             src/ios/Configs/ProviderCustomization.xcconfig
+          git log -1 --format='%H %cs %s'
+
+      - name: Patch App Group fallback (sideload certs lack the entitlement)
+        run: |
+          cd OpenMinis
+          python3 - <<'PY'
+          import pathlib
+
+          # 1) AppDirectories.appGroupContainer: fall back to the app's own
+          #    Library/Application Support when the App Group container is
+          #    unavailable (ESign-signed builds do not get
+          #    group.com.openminis.app). Without this, callers force-unwrap
+          #    nil and the app crashes on launch.
+          p = pathlib.Path("src/ios/Shared/Platform/AppDirectories.swift")
+          s = p.read_text()
+          old = "FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)"
+          new = old + """ ?? {
+              let fallback = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                  .appendingPathComponent("AppGroupFallback", isDirectory: true)
+              try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+              return fallback
+          }()"""
+          assert s.count(old) == 1, "AppDirectories patch anchor not unique"
+          p.write_text(s.replace(old, new))
+
+          # 2) MinisApp migration: same force-unwrap, route through the helper.
+          p = pathlib.Path("src/ios/MinisApp.swift")
+          s = p.read_text()
+          old = 'let container = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.com.openminis.app")!'
+          new = 'let container = AppDirectories.appGroupContainer("group.com.openminis.app")!'
+          assert old in s, "MinisApp patch anchor not found"
+          p.write_text(s.replace(old, new))
+          print("patches applied")
+          PY
+          grep -n "AppGroupFallback" src/ios/Shared/Platform/AppDirectories.swift
+          grep -n 'appGroupContainer("group.com.openminis.app")' src/ios/MinisApp.swift
+
+      - name: Restore native deps cache
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            OpenMinis/deps/libs
+            OpenMinis/deps/include
+            OpenMinis/deps/frameworks
+            OpenMinis/deps/resources
+            OpenMinis/deps/lame-build
+          key: openminis-deps-v1-${{ env.UPSTREAM_SHA }}
+
+      - name: Build native dependencies (LAME -> FFmpeg -> iSH -> rootfs -> rclone)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          cd OpenMinis
+          xcodebuild -downloadComponent MetalToolchain || true
+          ./deps/build_lame.sh
+          ./deps/build_ffmpeg.sh
+          ./deps/build_ish.sh
+          ./deps/prepare_alpine_rootfs.sh
+          ./deps/build_rclone_ios.sh
+          ls deps/libs deps/frameworks deps/resources
+
+      - name: Save native deps cache
+        if: always() && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            OpenMinis/deps/libs
+            OpenMinis/deps/include
+            OpenMinis/deps/frameworks
+            OpenMinis/deps/resources
+            OpenMinis/deps/lame-build
+          key: openminis-deps-v1-${{ env.UPSTREAM_SHA }}
+
+      - name: Build app (unsigned)
+        run: |
+          cd OpenMinis
+          set -o pipefail
+          xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/xcodebuild.log" | tail -100
+
+      - name: Package IPA
+        run: |
+          APP=$(find "$GITHUB_WORKSPACE/DerivedData/Build/Products" -maxdepth 2 -name 'Minis.app' | head -1)
+          echo "APP=$APP"
+          test -n "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist" || true
+          file "$APP/Minis" || ls "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload OpenMinis-1.16-unsigned.ipa
+          ls -lh OpenMinis-1.16-unsigned.ipa
+          shasum -a 256 OpenMinis-1.16-unsigned.ipa | tee OpenMinis-1.16-unsigned.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenMinis-1.16-unsigned-ipa
+          path: |
+            OpenMinis-1.16-unsigned.ipa
+            OpenMinis-1.16-unsigned.ipa.sha256
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          retention-days: 7
