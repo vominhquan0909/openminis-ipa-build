@@ -30,7 +30,7 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install ninja llvm libarchive pkg-config meson
+          brew install ninja llvm lld libarchive pkg-config meson
           python3 -m pip install --user meson || true
           echo "$HOME/Library/Python/3.9/bin" >> "$GITHUB_PATH"
           meson --version; ninja --version; go version || true
@@ -94,7 +94,7 @@ jobs:
             OpenMinis/deps/frameworks
             OpenMinis/deps/resources
             OpenMinis/deps/lame-build
-          key: openminis-deps-v1-${{ env.UPSTREAM_SHA }}
+          key: openminis-deps-v2-${{ env.UPSTREAM_SHA }}
 
       - name: Build native dependencies (LAME -> FFmpeg -> iSH -> rootfs -> rclone)
         if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -109,7 +109,7 @@ jobs:
           ls deps/libs deps/frameworks deps/resources
 
       - name: Save native deps cache
-        if: always() && steps.deps-cache.outputs.cache-hit != 'true'
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -118,7 +118,7 @@ jobs:
             OpenMinis/deps/frameworks
             OpenMinis/deps/resources
             OpenMinis/deps/lame-build
-          key: openminis-deps-v1-${{ env.UPSTREAM_SHA }}
+          key: openminis-deps-v2-${{ env.UPSTREAM_SHA }}
 
       - name: Build app (unsigned)
         run: |
