@@ -123,12 +123,18 @@ jobs:
       - name: Build app (unsigned)
         run: |
           cd OpenMinis
-          set -o pipefail
+          set +e
           xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tee "$GITHUB_WORKSPACE/xcodebuild.log" | tail -100
+            build > "$GITHUB_WORKSPACE/xcodebuild.log" 2>&1
+          status=$?
+          echo "=== error: lines ==="
+          grep -n "error:" "$GITHUB_WORKSPACE/xcodebuild.log" | head -60 || true
+          echo "=== last 40 lines ==="
+          tail -40 "$GITHUB_WORKSPACE/xcodebuild.log"
+          exit $status
 
       - name: Package IPA
         run: |
