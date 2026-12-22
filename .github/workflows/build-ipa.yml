@@ -84,6 +84,98 @@ jobs:
           grep -n "AppGroupFallback" src/ios/Shared/Platform/AppDirectories.swift
           grep -n 'appGroupContainer("group.com.openminis.app")' src/ios/MinisApp.swift
 
+      - name: Stub iOS 27-only APIs (runner SDK is 26.2)
+        run: |
+          cd OpenMinis
+          python3 - <<'PY'
+          import pathlib, re
+          root = pathlib.Path("src/ios")
+          def sub(path, old, new):
+              p = root/path; s = p.read_text()
+              assert old in s, f"anchor missing in {path}: {old[:60]}"
+              p.write_text(s.replace(old, new))
+
+          # Fold regions (iOS 27.1 SDK API): no folds on this SDK
+          sub("Views/Chat/AIChatView/Floating/FloatingWindowChrome.swift",
+          """        guard #available(iOS 27.1, *) else { return [] }
+                  let width = proxy.size.width
+                  return proxy.reservedRegions(kind: .division).filter(\.isActive).map(\.frame).map { f in
+                      direction == .rightToLeft ? CGRect(x: width - f.maxX, y: f.minY, width: f.width, height: f.height) : f
+                  }""",
+          """        return [] // iOS 27.1 reservedRegions not in this SDK""")
+          sub("Views/ContentView/Support/FoldAvoidance.swift",
+          """        guard #available(iOS 27.1, *) else { return .zero }
+                  let own = CGRect(origin: .zero, size: proxy.size)
+                  let folds = proxy.reservedRegions(kind: .division).filter(\.isActive).map(\.frame)
+                  return clearance(of: own, from: folds, maxShift: maxShift)""",
+          """        return .zero // iOS 27.1 reservedRegions not in this SDK""")
+
+          # Toolbar visibility priority (iOS 27 SDK API): keep default behaviour
+          p = root/"Views/ContentView/Support/ToolbarVisibilityPriority.swift"
+          p.write_text('''import SwiftUI
+
+          /// Stubbed for SDKs without iOS 27 ToolbarItemVisibilityPriority:
+          /// priorities are ignored, items keep the system's usual behaviour.
+          enum MinisToolbarPriority {
+              case low, standard, high, highest
+          }
+
+          extension ToolbarContent {
+              @ToolbarContentBuilder
+              func minisVisibilityPriority(_ priority: MinisToolbarPriority) -> some ToolbarContent {
+                  self
+              }
+          }
+          ''')
+
+          # Vertical bar trait (iOS 27.1 SDK API): never a vertical bar on this SDK
+          sub("Views/ContentView/Support/VerticalBarProbe.swift",
+          """            if #available(iOS 27.1, *) {
+                          registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
+                              (probe: ProbeView, _: UITraitCollection) in
+                              probe.report()
+                          }
+                      }""", "")
+          sub("Views/ContentView/Support/VerticalBarProbe.swift",
+          """            var vertical = false
+                      if #available(iOS 27.1, *) {
+                          vertical = traitCollection.verticalBarEdge != .unspecified
+                      }""",
+          """            let vertical = false""")
+          sub("Views/ContentView/Support/VerticalBarProbe.swift",
+          """        guard #available(iOS 27.1, *), let scene = SceneMetrics.activeWindowScene() else { return false }
+                  let traits = scene.keyWindow?.traitCollection ?? scene.traitCollection
+                  return traits.verticalBarEdge != .unspecified""",
+          """        return false""")
+
+          # Chat toolbar host: same two APIs
+          sub("Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift",
+          """            if #available(iOS 27.0, *) { item.visibilityPriority = .high }
+          """, "")
+          sub("Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift",
+          """            if #available(iOS 27.0, *) {
+                          searchItem.visibilityPriority = .high
+                          shareItem.visibilityPriority = .standard
+                          item.visibilityPriority = UIBarButtonItemVisibilityPriority(higherThan: .high)
+                      }
+          """, "")
+          sub("Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift",
+          """            var vertical = false
+                      if #available(iOS 27.1, *) {
+                          vertical = view.traitCollection.verticalBarEdge != .unspecified
+                      }""",
+          """            let vertical = false""")
+          sub("Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift",
+          """        if #available(iOS 27.1, *) {
+                      view.registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
+                          [weak coordinator] (anchor: AnchorView, _: UITraitCollection) in
+                          coordinator?.refreshVerticalBar(from: anchor)
+                      }
+                  }
+          """, "")
+          print("iOS27 stubs applied")
+          PY
+
       - name: Restore native deps cache
         id: deps-cache
         uses: actions/cache/restore@v4
