@@ -1,5 +1,5 @@
 //! Clean-room GXX protocol state machine, written by us to replace the
-//! closed `sign_cos.wasm` module. No WebAssembly, no third-party code:
+//! original closed signing module. No WebAssembly, no third-party code:
 //! crypto lives in `crypto.rs`, protobuf in `proto.rs`, both ours.
 //!
 //! Behaviour (packet layouts, stages, status codes) was recovered by

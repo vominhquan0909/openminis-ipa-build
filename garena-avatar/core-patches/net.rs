@@ -5,7 +5,7 @@ use std::time::Duration;
 /// Hardcoded host allowlist (added by our iOS build, not in upstream).
 ///
 /// Every TCP connection the core makes goes through `connect_tcp`, so this
-/// is the single choke point. The closed `sign_cos.wasm` module proposes
+/// is the single choke point. The protocol backend proposes
 /// the GXX and upload hosts; if it ever proposes anything other than the
 /// three official Garena endpoints below, the connection is refused before
 /// any byte (including the login packet) leaves the device.
