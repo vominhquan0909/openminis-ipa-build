@@ -34,7 +34,9 @@ enum Core {
 
     static func changeAvatar(account: String, password: String, image: Data) -> CoreResponse {
         image.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self).baseAddress
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return CoreResponse(ok: false, code: "invalid_image", handle: nil, captchaImage: nil)
+            }
             return parse(garena_change_avatar(account, password, bytes, image.count, "iPhone"))
         }
     }
@@ -48,7 +50,6 @@ enum Core {
     }
 }
 
-@main
 struct GarenaAvatarApp: App {
     var body: some Scene {
         WindowGroup { ContentView() }
@@ -129,7 +130,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Đổi avatar Garena")
-            .onChange(of: pickerItem) { _, item in
+            .onChange(of: pickerItem) { item in
                 guard let item else { return }
                 Task {
                     if let data = try? await item.loadTransferable(type: Data.self) {
@@ -192,7 +193,7 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 busy = false
                 password = ""
-                handle(response)
+                processResponse(response)
             }
         }
     }
@@ -210,7 +211,7 @@ struct ContentView: View {
                     captchaHandle = nil
                     captchaImage = nil
                 }
-                handle(response)
+                processResponse(response)
             }
         }
     }
@@ -224,7 +225,7 @@ struct ContentView: View {
         captchaAnswer = ""
     }
 
-    private func handle(_ response: CoreResponse) {
+    private func processResponse(_ response: CoreResponse) {
         if response.ok {
             setStatus("Đã đổi avatar! Mở Garena/Liên Quân, tải lại trang cá nhân để xem ảnh mới. Có thể cần vài phút hoặc đăng nhập lại.", error: false)
             return
@@ -256,3 +257,7 @@ struct ContentView: View {
         }
     }
 }
+
+// Entry point as top-level code: swiftc compiles this single file
+// without -parse-as-library, so @main cannot be used.
+GarenaAvatarApp.main()
