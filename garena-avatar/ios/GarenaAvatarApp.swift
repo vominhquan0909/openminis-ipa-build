@@ -14,7 +14,7 @@ struct CoreResponse: Decodable {
     let detail: String?
 
     enum CodingKeys: String, CodingKey {
-        case ok, code, handle
+        case ok, code, handle, detail
         case captchaImage = "captcha_image"
     }
 }
