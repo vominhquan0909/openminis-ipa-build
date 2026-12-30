@@ -1,15 +1,30 @@
 #!/usr/bin/env python3
-"""Apply our audited-build patches to a fresh clone of
-Yakayna/Garena-Avatar-Changer pinned at f22f41f.
+"""Transform a fresh clone of Yakayna/Garena-Avatar-Changer (pinned
+f22f41f) into our clean iOS core.
 
-Run from the clone root after copying core-patches/{net,sha256,ffi}.rs
-into src/. Every edit is anchored on exact upstream text; if upstream
-changes, this script fails loudly instead of silently skipping a lock.
+Run from the clone root. The workflow copies core-patches/{net,ffi}.rs
+into src/ first; this script copies the rest of our files itself and
+asserts every lock is present, failing loudly instead of silently
+skipping one.
+
+What changes:
+- backend.rs  -> our clean-room GXX state machine (no sign_cos.wasm)
+- crypto.rs   -> our MD5/SHA-256/XTEA
+- proto.rs    -> our protobuf wire codec
+- api.rs      -> our JSON/base64, captcha session TTL + cap
+- net.rs      -> our hardcoded Garena host allowlist (asserted)
+- ffi.rs      -> our C FFI for the SwiftUI shell
+- Cargo.toml  -> drop wasmi/getrandom/serde/serde_json/base64,
+                 image narrowed to jpeg/png, staticlib for iOS
+- http.rs     -> reject CRLF in path/content-type (header injection)
+- client.rs   -> cap upload chunk loop
 """
 import pathlib
+import shutil
 import sys
 
 root = pathlib.Path.cwd()
+patches = root.parent / "garena-avatar" / "core-patches"
 
 
 def patch(path, old, new):
@@ -20,32 +35,126 @@ def patch(path, old, new):
     print(f"patched {path}")
 
 
-# 1. Register the new modules (sha256 pin + C FFI for iOS).
+def copy_ours(name):
+    src = patches / name
+    if not src.exists():
+        sys.exit(f"PATCH FAILED: our file missing: {src}")
+    shutil.copyfile(src, root / "src" / name)
+    print(f"installed src/{name} (ours)")
+
+
+# 1. Install our modules, replacing the wasm backend and upstream api.
+for name in ("backend.rs", "crypto.rs", "proto.rs", "api.rs"):
+    copy_ours(name)
+
+# 2. Assert the allowlist net.rs really is ours (workflow copies it;
+#    a forgotten copy must fail the build, not silently drop the lock).
+net_rs = (root / "src" / "net.rs").read_text()
+if "ALLOWED_ENDPOINTS" not in net_rs or "mconnect.gxx.garenanow.com" not in net_rs:
+    sys.exit("PATCH FAILED: src/net.rs is not our allowlist version")
+print("allowlist net.rs present")
+
+# 3. Register our modules; drop the wasm pin module (no wasm anymore).
 patch(
     "src/lib.rs",
     "pub mod image_processing;\nmod net;",
-    "pub mod image_processing;\nmod ffi;\nmod net;\nmod sha256;",
+    "pub mod image_processing;\nmod crypto;\nmod ffi;\nmod net;\nmod proto;",
 )
 
-# 2. Refuse to run if the closed wasm module is not the audited bytes.
+# 4. Dependencies: no wasmi/getrandom/serde/base64, image jpeg/png only,
+#    exact versions, staticlib for iOS linking.
 patch(
-    "src/backend.rs",
-    """    pub fn new() -> CoreResult<Self> {
-        let config = wasmi::Config::default();""",
-    """    pub fn new() -> CoreResult<Self> {
-        // Our build: pin the closed signing module to the audited bytes.
-        // A different module must be re-audited before this pin moves.
-        if !crate::sha256::sign_cos_matches_pin(SIGN_COS_WASM) {
-            return Err(AvatarError::IntegrityError);
-        }
-        let config = wasmi::Config::default();""",
+    "Cargo.toml",
+    """[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# portable-dispatch avoids the recursive tail-call executor path, which
+# overflowed worker-thread stacks on a real ARM64 Android device.
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }""",
+    """[dependencies]
+# Our clean core: the only remaining crate is the image codec.
+# Protocol, crypto, JSON and base64 are hand-written in src/.
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }""",
 )
-
-# 3. Build a static library for iOS linking alongside the Android cdylib.
 patch(
     "Cargo.toml",
     'crate-type = ["cdylib", "rlib"]',
     'crate-type = ["cdylib", "rlib", "staticlib"]',
 )
+# Android JNI is not part of the iOS build; keep the lockfile lean.
+patch(
+    "Cargo.toml",
+    """
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+""",
+    "\n",
+)
+
+# 5. http.rs: reject CRLF in request path / content-type.
+patch(
+    "src/http.rs",
+    """fn request(
+    host: &str,
+    port: u16,
+    head: &[u8],""",
+    """fn reject_crlf(value: &str) -> CoreResult<()> {
+    if value.contains('\\r') || value.contains('\\n') {
+        return Err(AvatarError::IntegrityError);
+    }
+    Ok(())
+}
+
+fn request(
+    host: &str,
+    port: u16,
+    head: &[u8],""",
+)
+patch(
+    "src/http.rs",
+    """    timeout: Duration,
+) -> CoreResult<HttpResponse> {
+    let host_header = host_header(host, port);
+    let head = format!(
+        "POST {path} HTTP/1.1""",
+    """    timeout: Duration,
+) -> CoreResult<HttpResponse> {
+    reject_crlf(path)?;
+    reject_crlf(content_type)?;
+    let host_header = host_header(host, port);
+    let head = format!(
+        "POST {path} HTTP/1.1""",
+)
+patch(
+    "src/http.rs",
+    """pub fn get(host: &str, port: u16, path: &str, timeout: Duration) -> CoreResult<HttpResponse> {
+    let host_header = host_header(host, port);""",
+    """pub fn get(host: &str, port: u16, path: &str, timeout: Duration) -> CoreResult<HttpResponse> {
+    reject_crlf(path)?;
+    let host_header = host_header(host, port);""",
+)
+
+# 6. client.rs: cap the upload chunk loop so a misbehaving peer cannot
+#    keep the app uploading forever.
+patch(
+    "src/client.rs",
+    "        while self.backend.stage()? == STAGE_UPLOAD {",
+    """        let mut chunks_sent = 0usize;
+        while self.backend.stage()? == STAGE_UPLOAD {
+            chunks_sent += 1;
+            if chunks_sent > 512 {
+                return Err(AvatarError::ServerError);
+            }""",
+)
+
+# 7. The closed module must not be linked anymore: backend.rs is ours
+#    and must not reference the wasm bytes.
+backend_rs = (root / "src" / "backend.rs").read_text()
+if "sign_cos" in backend_rs or "wasmi" in backend_rs:
+    sys.exit("PATCH FAILED: backend.rs still references the closed module")
+print("backend.rs is clean-room, no wasm reference")
 
 print("all patches applied")

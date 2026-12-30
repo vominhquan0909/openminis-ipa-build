@@ -37,7 +37,7 @@ enum Core {
             guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else {
                 return CoreResponse(ok: false, code: "invalid_image", handle: nil, captchaImage: nil)
             }
-            return parse(garena_change_avatar(account, password, bytes, image.count, "iPhone"))
+            return parse(garena_change_avatar(account, password, bytes, image.count, UIDevice.current.model))
         }
     }
 
@@ -57,6 +57,7 @@ struct GarenaAvatarApp: App {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var pickerItem: PhotosPickerItem?
     @State private var imageData: Data?
     @State private var preview: UIImage?
@@ -98,12 +99,15 @@ struct ContentView: View {
 
                 Section("Tài khoản Garena") {
                     TextField("Tên tài khoản", text: $account)
+                        .textContentType(.username)
+                        .privacySensitive()
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .disabled(busy)
                     SecureField("Mật khẩu", text: $password)
+                        .textContentType(.password)
                         .disabled(busy)
-                    Text("Mật khẩu chỉ dùng trong bộ nhớ lúc đổi và gửi thẳng tới Garena. App không lưu mật khẩu, không có máy chủ trung gian.")
+                    Text("Mật khẩu chỉ dùng trong bộ nhớ lúc đổi và gửi thẳng tới Garena. App không lưu mật khẩu, không có máy chủ trung gian. Ảnh tải lên qua kết nối không mã hoá theo giao thức Garena, chỉ đổi trên mạng nhà hoặc 4G tin cậy, tránh Wi-Fi lạ.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -130,15 +134,28 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Đổi avatar Garena")
+            .overlay {
+                if scenePhase != .active {
+                    ZStack {
+                        Rectangle().fill(.background)
+                        Image(systemName: "lock.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                    }
+                    .ignoresSafeArea()
+                }
+            }
             .onChange(of: pickerItem) { item in
                 guard let item else { return }
                 Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        imageData = data
-                        preview = UIImage(data: data)
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       data.count <= 20_000_000,
+                       let prepared = Self.prepareAvatar(data) {
+                        imageData = prepared
+                        preview = UIImage(data: prepared)
                         status = ""
                     } else {
-                        setStatus("Không đọc được ảnh này, thử ảnh khác nhé.", error: true)
+                        setStatus("Không đọc được ảnh này, thử ảnh JPG/PNG nhỏ hơn nhé.", error: true)
                     }
                 }
             }
@@ -183,10 +200,15 @@ struct ContentView: View {
     }
 
     private func startChange() {
-        guard let imageData else { return }
+        guard !busy, let imageData else { return }
+        let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccount.contains("\0"), !password.contains("\0") else {
+            setStatus("Tài khoản hoặc mật khẩu chứa ký tự không hợp lệ.", error: true)
+            return
+        }
         busy = true
         status = ""
-        let accountCopy = account
+        let accountCopy = trimmedAccount
         let passwordCopy = password
         DispatchQueue.global(qos: .userInitiated).async {
             let response = Core.changeAvatar(account: accountCopy, password: passwordCopy, image: imageData)
@@ -199,7 +221,7 @@ struct ContentView: View {
     }
 
     private func submitCaptcha() {
-        guard let handle = captchaHandle else { return }
+        guard !busy, let handle = captchaHandle, !captchaAnswer.contains("\0") else { return }
         busy = true
         let answer = captchaAnswer
         DispatchQueue.global(qos: .userInitiated).async {
@@ -217,6 +239,7 @@ struct ContentView: View {
     }
 
     private func cancelCaptcha() {
+        guard !busy else { return }
         if let handle = captchaHandle {
             Core.cancel(handle: handle)
         }
@@ -225,18 +248,44 @@ struct ContentView: View {
         captchaAnswer = ""
     }
 
+    /// Center-crop to square, resize 512x512, re-encode. Re-encoding
+    /// strips EXIF/GPS metadata before anything leaves the device.
+    private static func prepareAvatar(_ data: Data) -> Data? {
+        guard let image = UIImage(data: data) else { return nil }
+        let side = min(image.size.width, image.size.height)
+        guard side > 0 else { return nil }
+        let origin = CGPoint(x: (image.size.width - side) / 2, y: (image.size.height - side) / 2)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 512, height: 512), format: format)
+        let rendered = renderer.image { _ in
+            image.draw(in: CGRect(x: -origin.x * 512 / side, y: -origin.y * 512 / side,
+                                  width: image.size.width * 512 / side,
+                                  height: image.size.height * 512 / side))
+        }
+        return rendered.jpegData(compressionQuality: 0.92)
+    }
+
     private func processResponse(_ response: CoreResponse) {
         if response.ok {
+            account = ""
+            imageData = nil
+            preview = nil
+            pickerItem = nil
             setStatus("Đã đổi avatar! Mở Garena/Liên Quân, tải lại trang cá nhân để xem ảnh mới. Có thể cần vài phút hoặc đăng nhập lại.", error: false)
             return
         }
         switch response.code {
         case "captcha_required":
-            captchaHandle = response.handle
-            if let base64 = response.captchaImage,
-               let data = Data(base64Encoded: base64) {
-                captchaImage = UIImage(data: data)
+            guard let handle = response.handle,
+                  let base64 = response.captchaImage,
+                  let data = Data(base64Encoded: base64),
+                  let image = UIImage(data: data) else {
+                setStatus("Không tải được ảnh mã xác minh, thử lại sau.", error: true)
+                return
             }
+            captchaHandle = handle
+            captchaImage = image
             setStatus("Garena yêu cầu mã xác minh.", error: false)
         case "login_rejected":
             setStatus("Đăng nhập bị từ chối. Kiểm tra lại tài khoản/mật khẩu. Tài khoản có OTP/2 lớp có thể không dùng được cách này.", error: true)
@@ -249,11 +298,11 @@ struct ContentView: View {
         case "captcha_fetch_failed":
             setStatus("Không tải được ảnh mã xác minh, thử lại sau.", error: true)
         case "integrity_error":
-            setStatus("Module ký không khớp bản đã kiểm chứng, app dừng để an toàn.", error: true)
+            setStatus("Dữ liệu Garena trả về không khớp kiểm chứng, app dừng để an toàn.", error: true)
         case "invalid_argument":
             setStatus("Thiếu tài khoản, mật khẩu hoặc ảnh.", error: true)
         default:
-            setStatus("Đổi avatar thất bại (\(response.code)). Thử lại sau ít phút.", error: true)
+            setStatus("Đổi avatar thất bại. Thử lại sau ít phút.", error: true)
         }
     }
 }
