@@ -330,6 +330,87 @@ patch(
                 })?;""",
 )
 
+# client.rs: upload HTTP failures must carry stage + status + a short,
+# sanitised body snippet. Status -8 from the backend used to surface as
+# a bare "bad response" with no way to tell header stage from chunk
+# stage or see what Garena actually replied.
+patch(
+    "src/client.rs",
+    """        let code = self
+            .backend
+            .upload_header(response.status, &response.body)?;
+        if code != CODE_OK {
+            return Err(AvatarError::from_status(code));
+        }""",
+    """        let code = self
+            .backend
+            .upload_header(response.status, &response.body)?;
+        if code != CODE_OK {
+            return Err(AvatarError::NetworkDetail(format!(
+                "http upload header: status {} body {}",
+                response.status,
+                body_snippet(&response.body)
+            )));
+        }""",
+)
+patch(
+    "src/client.rs",
+    """            let code = self
+                .backend
+                .upload_chunk_reply(response.status, &response.body)?;
+            if code != CODE_OK {
+                return Err(AvatarError::from_status(code));
+            }""",
+    """            let code = self
+                .backend
+                .upload_chunk_reply(response.status, &response.body)?;
+            if code != CODE_OK {
+                return Err(AvatarError::NetworkDetail(format!(
+                    "http upload chunk: status {} body {}",
+                    response.status,
+                    body_snippet(&response.body)
+                )));
+            }""",
+)
+patch(
+    "src/client.rs",
+    "/// Mirrors `extractBoundary` from the reference `lib/upload.js`.",
+    """/// Short printable snippet of an HTTP error body for diagnostics.
+/// Long hex runs (tokens, filenames) are masked so nothing sensitive
+/// reaches a screenshot.
+fn body_snippet(body: &[u8]) -> String {
+    let text: String = body
+        .iter()
+        .take(160)
+        .map(|byte| {
+            if byte.is_ascii_graphic() || *byte == b' ' {
+                *byte as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    let mut hex_run = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii_hexdigit() {
+            hex_run += 1;
+            if hex_run <= 8 {
+                out.push(ch);
+            } else if hex_run == 9 {
+                out.push_str("...");
+            }
+        } else {
+            hex_run = 0;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Mirrors `extractBoundary` from the reference `lib/upload.js`.""",
+)
+
 print("diagnostics patches applied")
 
 print("all patches applied")

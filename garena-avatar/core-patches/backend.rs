@@ -591,14 +591,14 @@ impl Backend {
 }
 
 fn make_filename(image: &[u8]) -> String {
+    // Recovered from the original module by driving it in a sandbox with
+    // fake data (2026-12-30): md5 hex + image length as a zero-padded
+    // 16-digit hex number + 16 zeros. Example: a 1880-byte PNG gives
+    // "<md5>00000000000007580000000000000000" (0x758 = 1880). The earlier
+    // decimal-length form made Garena reject the upload header request
+    // with a non-200 status.
     let digest = crypto::hex_lower(&crypto::md5(image));
-    let len_text = image.len().to_string();
-    let padded = if len_text.len() >= 10 {
-        len_text[len_text.len() - 10..].to_string()
-    } else {
-        format!("{:0>10}", len_text)
-    };
-    format!("{digest}0000000000000000000000{padded}")
+    format!("{digest}{:016x}0000000000000000", image.len())
 }
 
 fn sanitize_model(model: &str) -> String {
@@ -941,6 +941,11 @@ mod tests {
     fn filename_shape() {
         let name = make_filename(b"hello");
         assert_eq!(name.len(), 64);
-        assert!(name.ends_with("0000000005"));
+        // md5("hello") + len 5 as 16-digit hex + 16 zeros, matching the
+        // original module's filename shape byte for byte.
+        assert_eq!(
+            name,
+            "5d41402abc4b2a76b9719d911017c59200000000000000050000000000000000"
+        );
     }
 }
