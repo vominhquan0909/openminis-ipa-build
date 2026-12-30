@@ -157,4 +157,56 @@ if "sign_cos" in backend_rs or "wasmi" in backend_rs:
     sys.exit("PATCH FAILED: backend.rs still references the closed module")
 print("backend.rs is clean-room, no wasm reference")
 
+# 8. Network diagnostics: carry stage + OS error detail to the UI so a
+#    live failure says where it stuck (dns/connect/send/read/upload),
+#    instead of one generic network_error. No credentials in details:
+#    only operation names, Garena hostnames and io::Error text.
+patch(
+    "src/error.rs",
+    "    NetworkError,",
+    "    NetworkError,\n    NetworkDetail(String),",
+)
+patch(
+    "src/error.rs",
+    '            Self::NetworkError => "network_error",',
+    '            Self::NetworkError => "network_error",\n            Self::NetworkDetail(_) => "network_error",',
+)
+patch(
+    "src/error.rs",
+    """    /// Maps a status code returned by the signing backend.""",
+    """    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::NetworkDetail(message) => Some(message),
+            Self::Internal(message) => Some(message),
+            _ => None,
+        }
+    }
+
+    /// Maps a status code returned by the signing backend.""",
+)
+patch(
+    "src/gxx.rs",
+    "let stream = connect_tcp(host, port, timeout).map_err(|_| AvatarError::NetworkError)?;",
+    "let stream = connect_tcp(host, port, timeout)\n            .map_err(|err| AvatarError::NetworkDetail(format!(\"gxx connect: {err}\")))?;",
+)
+patch(
+    "src/gxx.rs",
+    """        self.stream
+            .write_all(packet)
+            .map_err(|_| AvatarError::NetworkError)""",
+    """        self.stream.write_all(packet).map_err(|err| {
+            AvatarError::NetworkDetail(format!("gxx send {} bytes: {err}", packet.len()))
+        })""",
+)
+patch(
+    "src/gxx.rs",
+    "                Ok(0) => return Err(AvatarError::NetworkError),",
+    '                Ok(0) => return Err(AvatarError::NetworkDetail(\"gxx read: server closed connection\".into())),',
+)
+patch(
+    "src/gxx.rs",
+    "                Err(_) => return Err(AvatarError::NetworkError),",
+    '                Err(err) => return Err(AvatarError::NetworkDetail(format!(\"gxx read: {err}\"))),',
+)
+
 print("all patches applied")

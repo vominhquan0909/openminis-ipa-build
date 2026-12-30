@@ -35,26 +35,35 @@ pub fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpSt
             "endpoint not in Garena allowlist",
         ));
     }
-    let addrs = (host, port).to_socket_addrs()?;
-    let mut last_error = None;
-    let mut saw_address = false;
-    for addr in addrs {
-        saw_address = true;
-        match TcpStream::connect_timeout(&addr, timeout) {
+    let mut addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| io::Error::new(err.kind(), format!("dns {host}: {err}")))?
+        .collect();
+    // iOS often returns IPv6 first on networks without working IPv6;
+    // trying each address for the full timeout looks like a hang and
+    // then a generic network error. Prefer IPv4, cap each attempt.
+    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("dns {host}: no address"),
+        ));
+    }
+    let per_addr = timeout.min(Duration::from_secs(6));
+    let mut errors = Vec::new();
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, per_addr) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
-            Err(err) => last_error = Some(err),
+            Err(err) => errors.push(format!("{addr} {err}")),
         }
     }
-    Err(last_error.unwrap_or_else(|| {
-        if saw_address {
-            io::Error::other("connection failed")
-        } else {
-            io::Error::new(io::ErrorKind::AddrNotAvailable, "host did not resolve")
-        }
-    }))
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("connect {host}:{port} failed: {}", errors.join("; ")),
+    ))
 }
 
 #[cfg(test)]

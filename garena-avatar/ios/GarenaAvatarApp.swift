@@ -11,6 +11,7 @@ struct CoreResponse: Decodable {
     let code: String
     let handle: UInt64?
     let captchaImage: String?
+    let detail: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, code, handle
@@ -21,13 +22,13 @@ struct CoreResponse: Decodable {
 enum Core {
     static func parse(_ pointer: UnsafeMutablePointer<CChar>?) -> CoreResponse {
         guard let pointer else {
-            return CoreResponse(ok: false, code: "internal_error", handle: nil, captchaImage: nil)
+            return CoreResponse(ok: false, code: "internal_error", handle: nil, captchaImage: nil, detail: nil)
         }
         defer { garena_free_string(pointer) }
         let json = String(cString: pointer)
         guard let data = json.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(CoreResponse.self, from: data) else {
-            return CoreResponse(ok: false, code: "internal_error", handle: nil, captchaImage: nil)
+            return CoreResponse(ok: false, code: "internal_error", handle: nil, captchaImage: nil, detail: nil)
         }
         return decoded
     }
@@ -35,7 +36,7 @@ enum Core {
     static func changeAvatar(account: String, password: String, image: Data) -> CoreResponse {
         image.withUnsafeBytes { raw in
             guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else {
-                return CoreResponse(ok: false, code: "invalid_image", handle: nil, captchaImage: nil)
+                return CoreResponse(ok: false, code: "invalid_image", handle: nil, captchaImage: nil, detail: nil)
             }
             return parse(garena_change_avatar(account, password, bytes, image.count, UIDevice.current.model))
         }
@@ -290,7 +291,7 @@ struct ContentView: View {
         case "login_rejected":
             setStatus("Đăng nhập bị từ chối. Kiểm tra lại tài khoản/mật khẩu. Tài khoản có OTP/2 lớp có thể không dùng được cách này.", error: true)
         case "network_error", "http_error":
-            setStatus("Lỗi mạng khi kết nối Garena. Kiểm tra mạng rồi thử lại.", error: true)
+            setStatus("Lỗi mạng khi kết nối Garena. Kiểm tra mạng rồi thử lại." + (response.detail.map { "\nChi tiết: \($0)" } ?? ""), error: true)
         case "invalid_image", "unsupported_format":
             setStatus("Ảnh không dùng được, thử ảnh JPG/PNG khác nhé.", error: true)
         case "image_too_large":

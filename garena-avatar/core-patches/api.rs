@@ -36,6 +36,7 @@ pub struct ChangeResponse {
     pub code: String,
     pub handle: Option<u64>,
     pub captcha_image: Option<String>,
+    pub detail: Option<String>,
 }
 
 impl ChangeResponse {
@@ -45,6 +46,7 @@ impl ChangeResponse {
             code: "done".to_string(),
             handle: None,
             captcha_image: None,
+            detail: None,
         }
     }
 
@@ -54,6 +56,7 @@ impl ChangeResponse {
             code: error.code().to_string(),
             handle: None,
             captcha_image: None,
+            detail: error.detail().map(str::to_string),
         }
     }
 
@@ -63,6 +66,7 @@ impl ChangeResponse {
             code: "captcha_required".to_string(),
             handle: Some(handle),
             captcha_image: Some(base64_encode(image)),
+            detail: None,
         }
     }
 
@@ -80,9 +84,25 @@ impl ChangeResponse {
         if let Some(image) = &self.captcha_image {
             out.push_str(&format!(",\"captcha_image\":\"{image}\""));
         }
+        if let Some(detail) = &self.detail {
+            out.push_str(&format!(",\"detail\":\"{}\"", json_escape(detail)));
+        }
         out.push('}');
         out
     }
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn base64_encode(data: &[u8]) -> String {
