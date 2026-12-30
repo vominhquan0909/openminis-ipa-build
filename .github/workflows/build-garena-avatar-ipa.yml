@@ -1,0 +1,99 @@
+name: Build Garena Avatar iOS IPA (unsigned, for ESign)
+
+on:
+  push:
+    branches: [garena-avatar-ios]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Pinned upstream commit that was audited (Yakayna/Garena-Avatar-Changer).
+  UPSTREAM_SHA: f22f41f82c596499a31490cc9f546df64636e21c
+  # SHA-256 of the audited closed signing module. Build fails on mismatch.
+  SIGN_COS_SHA256: 0d5df9719219a09040764280acf1a01fb38eff31eff8cdd7e7e71d6a2a234730
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone upstream core at audited commit
+        run: |
+          git clone https://github.com/Yakayna/Garena-Avatar-Changer.git core
+          cd core
+          git checkout "$UPSTREAM_SHA"
+          echo "wasm sha256:"
+          shasum -a 256 vendor/sign_cos.wasm
+          test "$(shasum -a 256 vendor/sign_cos.wasm | awk '{print $1}')" = "$SIGN_COS_SHA256"
+
+      - name: Apply our locks (host allowlist, wasm hash pin, C FFI)
+        run: |
+          cp garena-avatar/core-patches/net.rs garena-avatar/core-patches/sha256.rs garena-avatar/core-patches/ffi.rs core/src/
+          cd core && python3 ../garena-avatar/core-patches/apply_patches.py
+
+      - name: Install Rust iOS target
+        run: |
+          rustup target add aarch64-apple-ios
+          rustc --version; cargo --version
+
+      - name: Run core tests (allowlist, hash pin, protocol constants)
+        working-directory: core
+        run: |
+          set -o pipefail
+          cargo test --release 2>&1 | tail -30
+
+      - name: Build Rust core for iOS arm64
+        working-directory: core
+        run: |
+          cargo build --release --target aarch64-apple-ios
+          ls -lh target/aarch64-apple-ios/release/libgarena_avatar_core.a
+
+      - name: Build SwiftUI app and package unsigned IPA
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p Payload/GarenaAvatar.app
+          swiftc -O \
+            -sdk "$SDK" \
+            -target arm64-apple-ios16.0 \
+            -import-objc-header garena-avatar/ios/GarenaCore.h \
+            garena-avatar/ios/GarenaAvatarApp.swift \
+            core/target/aarch64-apple-ios/release/libgarena_avatar_core.a \
+            -framework Security -framework SystemConfiguration \
+            -liconv -lresolv \
+            -o Payload/GarenaAvatar.app/GarenaAvatar
+          cp garena-avatar/ios/Info.plist Payload/GarenaAvatar.app/Info.plist
+          file Payload/GarenaAvatar.app/GarenaAvatar
+          zip -qry GarenaAvatar-iOS-unsigned.ipa Payload
+          ls -lh GarenaAvatar-iOS-unsigned.ipa
+          unzip -l GarenaAvatar-iOS-unsigned.ipa
+
+      - name: Scan binary strings for unexpected endpoints
+        run: |
+          strings Payload/GarenaAvatar.app/GarenaAvatar > /tmp/strings.txt
+          echo "--- domains found ---"
+          grep -Eo '[a-z0-9.-]+\.(com|net|online|io|org|vn)' /tmp/strings.txt | sort -u || true
+          echo "--- allowlist check ---"
+          if grep -E 'sha-mod|telegram|discord\.com/api|webhook' /tmp/strings.txt; then
+            echo "UNEXPECTED ENDPOINT FOUND"; exit 1
+          fi
+          grep -c 'mconnect.gxx.garenanow.com' /tmp/strings.txt
+          grep -c 'f.gxx.garenanow.com' /tmp/strings.txt
+          grep -c 'captcha.garena.com' /tmp/strings.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GarenaAvatar-iOS-unsigned
+          path: GarenaAvatar-iOS-unsigned.ipa
+
+      - name: Publish IPA as release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="garena-build-${{ github.run_number }}"
+          gh release create "$TAG" GarenaAvatar-iOS-unsigned.ipa \
+            --title "Garena Avatar iOS $TAG (unsigned)" \
+            --notes "Unsigned IPA, sign with ESign. Core: Yakayna/Garena-Avatar-Changer @ $UPSTREAM_SHA + host allowlist + wasm hash pin. Not live-tested with a real account."
