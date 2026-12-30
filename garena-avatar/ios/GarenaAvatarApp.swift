@@ -58,6 +58,8 @@ struct GarenaAvatarApp: App {
 }
 
 struct ContentView: View {
+    // Shown on screen so a screenshot proves which build is running.
+    static let appVersion = "1.2.0 (build 8)"
     @Environment(\.scenePhase) private var scenePhase
     @State private var pickerItem: PhotosPickerItem?
     @State private var imageData: Data?
@@ -74,6 +76,11 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Text("Phiên bản \(Self.appVersion) — lõi sạch, chẩn đoán chi tiết")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section("Ảnh đại diện") {
                     HStack {
                         if let preview {
@@ -131,6 +138,7 @@ struct ContentView: View {
                     Section {
                         Text(status)
                             .foregroundStyle(statusIsError ? .red : .green)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -291,7 +299,7 @@ struct ContentView: View {
         case "login_rejected":
             setStatus("Đăng nhập bị từ chối. Kiểm tra lại tài khoản/mật khẩu. Tài khoản có OTP/2 lớp có thể không dùng được cách này.", error: true)
         case "network_error", "http_error":
-            setStatus("Lỗi mạng khi kết nối Garena. Kiểm tra mạng rồi thử lại." + (response.detail.map { "\nChi tiết: \($0)" } ?? ""), error: true)
+            setStatus("Lỗi mạng khi kết nối Garena. Kiểm tra mạng rồi thử lại.\nChi tiết: " + (response.detail ?? "lõi không trả chi tiết — kiểm tra đang chạy đúng bản \(Self.appVersion)"), error: true)
         case "invalid_image", "unsupported_format":
             setStatus("Ảnh không dùng được, thử ảnh JPG/PNG khác nhé.", error: true)
         case "image_too_large":

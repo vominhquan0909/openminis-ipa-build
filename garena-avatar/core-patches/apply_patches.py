@@ -209,4 +209,127 @@ patch(
     '                Err(err) => return Err(AvatarError::NetworkDetail(format!(\"gxx read: {err}\"))),',
 )
 
+# 9. Mandatory diagnostics everywhere else: no plain NetworkError may
+#    reach the UI. http.rs stages, gxx timeouts, and client round
+#    context (wanted/encrypted/bytes/frames) all carry detail text.
+patch(
+    "src/error.rs",
+    "    pub fn detail(&self) -> Option<&str> {",
+    """    pub fn with_context(self, context: String) -> Self {
+        match self {
+            Self::NetworkDetail(message) => Self::NetworkDetail(format!("{context}: {message}")),
+            Self::NetworkError => Self::NetworkDetail(context),
+            other => other,
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {""",
+)
+
+def replace_all(path, old, new, minimum=1):
+    text = (root / path).read_text()
+    count = text.count(old)
+    if count < minimum:
+        sys.exit(f"PATCH FAILED: anchor x{count} in {path}:\n{old}")
+    (root / path).write_text(text.replace(old, new))
+    print(f"patched {path} x{count}")
+
+
+# gxx.rs remaining plain errors: socket timeouts + read with buffer size.
+replace_all(
+    "src/gxx.rs",
+    ".map_err(|_| AvatarError::NetworkError)?;",
+    ".map_err(|err| AvatarError::NetworkDetail(format!(\"gxx socket option: {err}\")))?;",
+    minimum=3,
+)
+patch(
+    "src/gxx.rs",
+    '                Ok(0) => return Err(AvatarError::NetworkDetail("gxx read: server closed connection".into())),',
+    '                Ok(0) => return Err(AvatarError::NetworkDetail(format!("gxx read: server closed connection after {} buffered bytes", self.buffered.len()))),',
+)
+patch(
+    "src/gxx.rs",
+    '                Err(err) => return Err(AvatarError::NetworkDetail(format!("gxx read: {err}"))),',
+    '                Err(err) => return Err(AvatarError::NetworkDetail(format!("gxx read ({} buffered bytes): {err}", self.buffered.len()))),',
+)
+
+# http.rs: every plain NetworkError becomes a staged detail. The
+# anchors are identical map_err lines, so label them by position:
+# connect, read-timeout, write-timeout, write head, write body, flush,
+# read body, read line x2, chunk body, chunk crlf, read to end.
+_http_labels = [
+    "http connect",
+    "http socket option",
+    "http socket option",
+    "http send head",
+    "http send body",
+    "http flush",
+    "http read body",
+    "http read line",
+    "http read chunk",
+    "http read chunk crlf",
+    "http read to end",
+]
+_http_text = (root / "src/http.rs").read_text()
+_http_anchor = "AvatarError::NetworkError"
+if _http_text.count(_http_anchor) != len(_http_labels) + 1:
+    sys.exit(
+        "PATCH FAILED: http.rs plain NetworkError count "
+        f"{_http_text.count(_http_anchor)} != {len(_http_labels)}"
+    )
+for _label in _http_labels:
+    _http_text = _http_text.replace(
+        ".map_err(|_| AvatarError::NetworkError)?",
+        f'.map_err(|err| AvatarError::NetworkDetail(format!("{_label}: {{err}}")))?',
+        1,
+    )
+_http_text = _http_text.replace(
+    "return Err(AvatarError::NetworkError);",
+    'return Err(AvatarError::NetworkDetail("http read line: server closed connection".into()));',
+    1,
+)
+if "AvatarError::NetworkError" in _http_text:
+    sys.exit("PATCH FAILED: http.rs still has plain NetworkError")
+(root / "src/http.rs").write_text(_http_text)
+print("patched src/http.rs diagnostics")
+
+# client.rs: wrap send/read errors with round context so the detail
+# says which login round, how many bytes were sent, frames read.
+patch(
+    "src/client.rs",
+    """        connection.send(packet)?;
+
+        for _ in 0..MAX_FRAMES {
+            let frame = self
+                .connection
+                .as_mut()
+                .ok_or(AvatarError::Internal("GXX connection disappeared".into()))?
+                .read_frame()?;""",
+    """        let wanted_name = match wanted {
+            Wanted::Login => "login",
+            Wanted::Update => "update",
+        };
+        connection.send(packet).map_err(|err| {
+            err.with_context(format!(
+                "gxx {wanted_name} send {} bytes encrypted={encrypted}",
+                packet.len()
+            ))
+        })?;
+
+        for frame_index in 0..MAX_FRAMES {
+            let frame = self
+                .connection
+                .as_mut()
+                .ok_or(AvatarError::Internal("GXX connection disappeared".into()))?
+                .read_frame()
+                .map_err(|err| {
+                    err.with_context(format!(
+                        "gxx {wanted_name} read after sending {} bytes encrypted={encrypted} frames_read={frame_index}",
+                        packet.len()
+                    ))
+                })?;""",
+)
+
+print("diagnostics patches applied")
+
 print("all patches applied")

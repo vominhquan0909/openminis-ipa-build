@@ -51,12 +51,27 @@ impl ChangeResponse {
     }
 
     fn error(error: &AvatarError) -> Self {
+        // Diagnostics are mandatory for network-shaped failures: a live
+        // screenshot must always carry a detail line, never a bare code.
+        let detail = error.detail().map(str::to_string).or_else(|| match error {
+            AvatarError::NetworkError => {
+                Some("network stage unknown (no detail from core)".to_string())
+            }
+            AvatarError::HttpError => Some("http stage: bad response from Garena".to_string()),
+            AvatarError::CaptchaFetchError => {
+                Some("captcha fetch stage: no image from captcha.garena.com".to_string())
+            }
+            AvatarError::ServerError => {
+                Some("server stage: unexpected Garena reply".to_string())
+            }
+            _ => None,
+        });
         Self {
             ok: false,
             code: error.code().to_string(),
             handle: None,
             captcha_image: None,
-            detail: error.detail().map(str::to_string),
+            detail,
         }
     }
 
@@ -213,8 +228,12 @@ fn create_captcha_session(
 
 fn fetch_captcha_image(key: &str) -> CoreResult<Vec<u8>> {
     let path = format!("{CAPTCHA_PATH_PREFIX}{}", encode_uri_component(key));
-    let response = http::get(CAPTCHA_HOST, CAPTCHA_PORT, &path, CAPTCHA_TIMEOUT)
-        .map_err(|_| AvatarError::CaptchaFetchError)?;
+    let response = http::get(CAPTCHA_HOST, CAPTCHA_PORT, &path, CAPTCHA_TIMEOUT).map_err(
+        |error| match error.detail() {
+            Some(detail) => AvatarError::NetworkDetail(format!("captcha fetch: {detail}")),
+            None => AvatarError::CaptchaFetchError,
+        },
+    )?;
     if response.status != 200 || response.body.is_empty() {
         return Err(AvatarError::CaptchaFetchError);
     }

@@ -32,38 +32,52 @@ pub fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpSt
     if !endpoint_allowed(host, port) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "endpoint not in Garena allowlist",
+            format!("endpoint {host}:{port} not in Garena allowlist"),
         ));
     }
-    let mut addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|err| io::Error::new(err.kind(), format!("dns {host}: {err}")))?
-        .collect();
-    // iOS often returns IPv6 first on networks without working IPv6;
-    // trying each address for the full timeout looks like a hang and
-    // then a generic network error. Prefer IPv4, cap each attempt.
-    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
-    if addrs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            format!("dns {host}: no address"),
-        ));
-    }
-    let per_addr = timeout.min(Duration::from_secs(6));
-    let mut errors = Vec::new();
-    for addr in &addrs {
-        match TcpStream::connect_timeout(addr, per_addr) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
+    // Two full DNS+connect rounds: a transient DNS answer or a dead
+    // first address on iOS must not fail the whole login. Every error
+    // carries the addresses actually tried, for the on-screen detail.
+    let mut last_error = String::new();
+    for round in 1..=2 {
+        let mut addrs: Vec<_> = match (host, port).to_socket_addrs() {
+            Ok(iter) => iter.collect(),
+            Err(err) => {
+                last_error = format!("round {round} dns {host}: {err}");
+                continue;
             }
-            Err(err) => errors.push(format!("{addr} {err}")),
+        };
+        // iOS often returns IPv6 first on networks without working IPv6;
+        // trying each address for the full timeout looks like a hang and
+        // then a generic network error. Prefer IPv4, cap each attempt.
+        addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+        addrs.dedup();
+        if addrs.is_empty() {
+            last_error = format!("round {round} dns {host}: no address");
+            continue;
         }
+        let per_addr = timeout.min(Duration::from_secs(6));
+        let mut errors = Vec::new();
+        for addr in &addrs {
+            match TcpStream::connect_timeout(addr, per_addr) {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(err) => errors.push(format!("{addr} {err}")),
+            }
+        }
+        last_error = format!(
+            "round {round} connect {host}:{port} tried [{}]: {}",
+            addrs
+                .iter()
+                .map(|addr| addr.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            errors.join("; ")
+        );
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!("connect {host}:{port} failed: {}", errors.join("; ")),
-    ))
+    Err(io::Error::new(io::ErrorKind::TimedOut, last_error))
 }
 
 #[cfg(test)]
